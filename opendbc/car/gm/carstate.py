@@ -3,7 +3,8 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.gm.values import DBC, AccState, CruiseButtons, STEER_THRESHOLD, SDGM_CAR, ALT_ACCS, GMFlags
+from opendbc.car.gm import gmcan
+from opendbc.car.gm.values import DBC, AccState, CruiseButtons, STEER_THRESHOLD, SDGM_CAR, ALT_ACCS, GMFlags, CAR
 
 ButtonType = structs.CarState.ButtonEvent.Type
 TransmissionType = structs.CarParams.TransmissionType
@@ -13,6 +14,16 @@ STANDSTILL_THRESHOLD = 10 * 0.0311
 
 BUTTONS_DICT = {CruiseButtons.RES_ACCEL: ButtonType.accelCruise, CruiseButtons.DECEL_SET: ButtonType.decelCruise,
                 CruiseButtons.MAIN: ButtonType.mainCruise, CruiseButtons.CANCEL: ButtonType.cancel}
+
+
+def create_stock_long_cancel_button_events() -> list[structs.CarState.ButtonEvent]:
+  """Create an atomic synthetic cancel click for a stock ACC authority loss."""
+  # A press-only synthetic cancel can latch button trackers; keep both edges
+  # in one carState message so they cannot be lost separately.
+  return [
+    structs.CarState.ButtonEvent(pressed=True, type=ButtonType.cancel),
+    structs.CarState.ButtonEvent(pressed=False, type=ButtonType.cancel),
+  ]
 
 
 class CarState(CarStateBase):
@@ -30,6 +41,14 @@ class CarState(CarStateBase):
     self.buttons_counter = 0
 
     self.distance_button = 0
+
+    # Trailblazer camera longitudinal state
+    self.cam_ascm_2cb_counter = 0
+    self.cam_ascm_2cb_counter_updated = False
+    self.cam_ascm_2cb_counter_ts_nanos = 0
+    self.cam_stock_long_active = None
+    self.cam_stock_long_cancel = False
+    self.cam_acc_status = None
 
   def update_button_enable(self, buttonEvents: list[structs.CarState.ButtonEvent]):
     if not self.CP.pcmCruise:
@@ -61,6 +80,27 @@ class CarState(CarStateBase):
     if self.CP.networkLocation == NetworkLocation.fwdCamera:
       self.pt_lka_steering_cmd_counter = pt_cp.vl["ASCMLKASteeringCmd"]["RollingCounter"]
       self.cam_lka_steering_cmd_counter = cam_cp.vl["ASCMLKASteeringCmd"]["RollingCounter"]
+
+    # The stock 0x2CB counter lags ASCM_2CD by one cycle during some cold starts
+    # and aligns with it after ACC activates. Follow 0x2CB itself instead.
+    self.cam_ascm_2cb_counter_updated = False
+    self.cam_stock_long_cancel = False
+    if self.CP.openpilotLongitudinalControl and self.CP.carFingerprint == CAR.CHEVROLET_TRAILBLAZER:
+      counters = cam_cp.vl_all["ASCMGasRegenCmd"]["RollingCounter"]
+      active_states = cam_cp.vl_all["ASCMGasRegenCmd"]["GasRegenCmdActive"]
+      self.cam_ascm_2cb_counter_updated = len(counters) > 0 and len(active_states) > 0
+      if self.cam_ascm_2cb_counter_updated:
+        previous_stock_long_active = self.cam_stock_long_active
+        self.cam_ascm_2cb_counter = int(counters[-1])
+        self.cam_ascm_2cb_counter_ts_nanos = cam_cp.ts_nanos["ASCMGasRegenCmd"]["RollingCounter"]
+        self.cam_stock_long_active = bool(active_states[-1])
+        self.cam_stock_long_cancel = previous_stock_long_active is True and not self.cam_stock_long_active
+
+      # Keep the camera's complete ACC state as the template for the replacement
+      # 0x370. This Trailblazer generation expects ACCCruiseState and the two
+      # constant bits to retain the stock values (2, 0, 0).
+      if len(cam_cp.vl_all["ASCMActiveCruiseControlStatus"]["ACCCruiseState"]) > 0:
+        self.cam_acc_status = copy.copy(cam_cp.vl["ASCMActiveCruiseControlStatus"])
 
     # This is to avoid a fault where you engage while still moving backwards after shifting to D.
     # An Equinox has been seen with an unsupported status (3), so only check if either wheel is in reverse (2)
@@ -154,6 +194,13 @@ class CarState(CarStateBase):
                               {1: ButtonType.gapAdjustCruise})
       ]
 
+    if self.cam_stock_long_cancel:
+      # Treat the camera's active-to-inactive edge like a complete momentary
+      # cancel click. The controller has already neutralized this cycle's
+      # actuation; this edge also prevents openpilot from remaining visually
+      # engaged with no ACC without latching the cruise-button state machine.
+      ret.buttonEvents = [*ret.buttonEvents, *create_stock_long_cancel_button_events()]
+
     if ret.vEgo < self.CP.minSteerSpeed:
       ret.lowSpeedAlert = True
 
@@ -171,8 +218,11 @@ class CarState(CarStateBase):
       ("ASCMLKASteeringCmd", float('nan')),
     ]
 
+    cam_messages = []
+    cam_messages += gmcan.get_longitudinal_sync_messages(CP)
+
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, 0),
-      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 2),
+      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_messages, 2),
       Bus.loopback: CANParser(DBC[CP.carFingerprint][Bus.pt], loopback_messages, 128),
     }
